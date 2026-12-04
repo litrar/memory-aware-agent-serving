@@ -21,25 +21,46 @@ terraform {
 # ---------------------------------------------------------------- variables
 
 variable "region" {
-  description = "The org SCP only allows EC2 in us-east-2."
+  description = "AWS region allowed by your course account; use the region of your course resources."
   type        = string
   default     = "us-east-2"
 }
 
 variable "instance_type" {
   type    = string
-  default = "g4dn.xlarge"
+  default = "m7i.xlarge"
 }
 
 variable "key_name" {
-  description = "Name of an existing EC2 key pair for SSH access."
+  description = "EC2 key pair name. Existing key unless ssh_public_key_path is supplied."
   type        = string
+}
+
+variable "ssh_public_key_path" {
+  description = "Optional local PUBLIC key file to register as key_name. Never pass a private key."
+  type        = string
+  default     = null
+}
+
+variable "expected_account_id" {
+  description = "Optional AWS account ID that is permitted to receive this deployment."
+  type        = string
+  default     = null
+}
+
+variable "instance_name" {
+  type    = string
+  default = "cse291-cpu"
 }
 
 variable "ssh_cidr" {
   description = "CIDR allowed to SSH in. Narrow this to your own IP (x.x.x.x/32)."
   type        = string
-  default     = "0.0.0.0/0"
+
+  validation {
+    condition     = can(cidrnetmask(var.ssh_cidr)) && var.ssh_cidr != "0.0.0.0/0"
+    error_message = "Provide an IPv4 CIDR restricted to your SSH clients, typically your public IP /32."
+  }
 }
 
 variable "use_spot" {
@@ -51,7 +72,8 @@ variable "use_spot" {
 # ---------------------------------------------------------------- provider
 
 provider "aws" {
-  region = var.region
+  region              = var.region
+  allowed_account_ids = var.expected_account_id == null ? null : [var.expected_account_id]
 
   default_tags {
     tags = {
@@ -70,20 +92,32 @@ data "aws_vpc" "default" {
 # Ubuntu 22.04 with NVIDIA driver + CUDA preinstalled, so no driver setup is needed.
 data "aws_ami" "gpu" {
   most_recent = true
-  owners      = ["amazon"]
+  owners      = ["099720109477"]
 
   filter {
     name   = "name"
-    values = ["Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04) *"]
+    values = ["ubuntu/images/hvm-ssd*/ubuntu-jammy-22.04-amd64-server-*"]
   }
 
   filter {
     name   = "architecture"
     values = ["x86_64"]
   }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
 }
 
 # ---------------------------------------------------------------- resources
+
+resource "aws_key_pair" "ssh" {
+  count = var.ssh_public_key_path == null ? 0 : 1
+
+  key_name   = var.key_name
+  public_key = file(pathexpand(var.ssh_public_key_path))
+}
 
 resource "aws_security_group" "gpu" {
   name_prefix = "cse291-gpu-"
@@ -109,7 +143,7 @@ resource "aws_security_group" "gpu" {
 resource "aws_instance" "gpu" {
   ami                    = data.aws_ami.gpu.id
   instance_type          = var.instance_type
-  key_name               = var.key_name
+  key_name               = var.ssh_public_key_path == null ? var.key_name : aws_key_pair.ssh[0].key_name
   vpc_security_group_ids = [aws_security_group.gpu.id]
 
   dynamic "instance_market_options" {
@@ -126,6 +160,7 @@ resource "aws_instance" "gpu" {
   # Size is left unset so the volume matches the AMI snapshot (the minimum allowed).
   root_block_device {
     volume_type           = "gp3"
+    volume_size           = 40
     delete_on_termination = true
   }
 
@@ -134,7 +169,7 @@ resource "aws_instance" "gpu" {
   }
 
   tags = {
-    Name = "cse291-gpu"
+    Name = var.instance_name
   }
 }
 
@@ -142,6 +177,10 @@ resource "aws_instance" "gpu" {
 
 output "public_ip" {
   value = aws_instance.gpu.public_ip
+}
+
+output "instance_id" {
+  value = aws_instance.gpu.id
 }
 
 output "ssh" {

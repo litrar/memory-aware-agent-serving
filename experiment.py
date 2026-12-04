@@ -1,4 +1,4 @@
-"""Phase 1 FIFO concurrency sweep: the same workload at each C, with a fixed shared KV capacity.
+"""Scheduler concurrency sweep with the same workload and shared KV capacity at each C.
 
 Each C starts a fresh llama-server; model loading is excluded from task makespan.
 No warm-up request is issued, preserving empty slot state at the start of each run.
@@ -129,7 +129,7 @@ def print_sweep(results, best):
               f"{f(h['peak_server_anon_mib'], '.0f'):>8} {f(h['slot_context_tokens_total_peak'], '.0f'):>8} "
               f"{f(h['effective_concurrency'], '.2f'):>5} {f(kv_full, 'd'):>7} {f(h['output_tokens_per_task'], '.0f'):>8} "
               f"{metrics.fmt_pct(h['length_cut_frac']):>5}"
-              + ('   <- best fixed C' if m['run'] == best['run'] else ''))
+              + ('   <- best C' if m['run'] == best['run'] else ''))
     print('done = completed/offered tasks; slot ctx = peak /slots context tokens (a token count, not KV use); busy = mean '
           'server busy slots; KV full = server.log purges + retries + errors; out/task = output tokens per completed '
           'task; cut = requests stopped at max_tokens')
@@ -142,7 +142,8 @@ def summarize(results, out, no_plot):
     manifest = out / 'experiment.json'
     if manifest.exists():
         data = json.loads(manifest.read_text(encoding='utf-8'))
-        data['best_fixed_concurrency'] = best
+        key = 'best_fixed_concurrency' if data.get('scheduler', 'task_fifo') == 'task_fifo' else 'best_concurrency'
+        data[key] = best
         manifest.write_text(json.dumps(data, indent=2), encoding='utf-8')
     if not no_plot:
         plot(results, out / 'curves.png', best)
@@ -161,6 +162,9 @@ def plot(results, path, best=None):
 
     results = sorted(results, key=lambda m: m["concurrency"])
     cs = [m["concurrency"] for m in results]
+    condition = results[0].get("condition") or {}
+    policy = condition.get("scheduler") or "task_fifo"
+    unit = "tasks" if policy == "task_fifo" else "LLM requests"
 
     def get(m, *keys, scale=1.0):
         for k in keys:
@@ -182,7 +186,7 @@ def plot(results, path, best=None):
             ax.spines[s].set_visible(False)
         ax.set_xticks(cs)
     for ax in axes[-1]:
-        ax.set_xlabel("concurrency C (tasks admitted at once)")
+        ax.set_xlabel(f"concurrency C ({unit} in flight)")
 
     def legend_above(ax):
         """Legend in one row between the title and the plot, so it never covers data. Left out of tight_layout,
@@ -232,7 +236,7 @@ def plot(results, path, best=None):
           [("tasks/min", each("throughput", "tasks_per_min"))], "{:.2f}".format)
     if best:
         axes[0, 1].axvline(best["concurrency"], color=INK_2, linestyle=":", linewidth=1)
-        axes[0, 1].annotate("best fixed C", (best["concurrency"], 0), xytext=(3, 3), textcoords="offset points",
+        axes[0, 1].annotate("best C", (best["concurrency"], 0), xytext=(3, 3), textcoords="offset points",
                             color=INK_2, fontsize=8)
 
     lines(axes[0, 2], "Task completion time (arrive → end), s",
@@ -298,9 +302,9 @@ def plot(results, path, best=None):
     r0 = results[0]
     model = os.path.basename(r0.get("model") or "?")
     backend = "fake LLM" if r0.get("test") else "llama.cpp llama-server (fixed shared KV)"
-    cond = r0.get("condition") or {}
+    cond = condition
     delay = cond.get("tool_delay_override")
-    fig.suptitle(f"FIFO concurrency sweep — {model}, {backend}, {r0['n_tasks']} tasks per run, "
+    fig.suptitle(f"{policy} concurrency sweep — {model}, {backend}, {r0['n_tasks']} tasks per run, "
                  f"combination {cond.get('combination') or 'default'}, long tier {cond.get('long_tier') or 'near'}, "
                  f"tool delay {delay if delay is not None else 'from workload'}",
                  x=0.01, ha="left", fontsize=11, color=INK)
@@ -311,6 +315,10 @@ def plot(results, path, best=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    from prediction.runtime import (add_prediction_arguments, validate_prediction_arguments,
+                                    prediction_settings, prediction_cli_args)
+    add_prediction_arguments(ap, default=None)
+    agent.add_scheduler_arguments(ap)
     ap.add_argument('-C', '--concurrency', type=int, nargs='+', default=[1, 2])
     ap.add_argument('-n', type=int, default=6)
     ap.add_argument('--workload', type=Path, default=HERE / 'task-generator/source/phase1-articles.toml')
@@ -348,6 +356,11 @@ def main():
             or args.slots < max(args.concurrency) or args.ctx_size <= 0 or args.threads <= 0
             or args.timeout <= 0 or args.mem_interval < 0):
         ap.error('require distinct positive C, slots >= max C, positive capacity/threads/timeout and nonnegative sampling interval')
+    try:
+        agent.configure_scheduler(args, server_capacity=args.ctx_size)
+        validate_prediction_arguments(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     tasks = agent.load_workload(args.workload, args.combination, args.long_tier, args.n, args.seed)
     if args.tool_delay is not None:             # recorded in the manifest overrides, so every C replays it
         agent.apply_tool_delay(tasks, args.tool_delay)
@@ -366,11 +379,14 @@ def main():
     manifest = dict(workload=str(args.workload), combination=args.combination, long_tier=args.long_tier,
                     selection_seed=args.seed, tool_delay_override=args.tool_delay,
                     cache_prompt=args.cache_prompt == 'on', n_tasks=len(tasks),
-                    concurrency=args.concurrency, runner='agent.py', scheduler='task_fifo', arrival='all_at_once_file_order',
+                    concurrency=args.concurrency, runner='agent.py', scheduler=args.scheduler,
+                    concurrency_unit='tasks' if args.scheduler == 'task_fifo' else 'requests',
+                    scheduler_settings=agent.scheduler_settings(args), arrival='all_at_once_file_order',
                     test=args.test, server_command=None if args.test else server_cmd(args), url=url,
                     warmup=False,
                     timeout_s=args.timeout, mem_interval_s=args.mem_interval, snapshot=str(snapshot),
                     git=git_state(), python=sys.version.split()[0], platform=platform.platform())
+    manifest['prediction'] = prediction_settings(args)
     (out / 'experiment.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     results = []
     for c in args.concurrency:
@@ -383,7 +399,11 @@ def main():
             cmd = [sys.executable, '-B', str(HERE / 'agent.py'), '--workload', str(snapshot),
                    '-c', str(c), '--timeout', str(args.timeout), '--mem-interval', str(args.mem_interval),
                    '--url', url, '--out-dir', str(out.resolve()), '--run-name', run,
-                   '--cache-prompt', args.cache_prompt]
+                   '--cache-prompt', args.cache_prompt, '--scheduler', args.scheduler]
+            if args.scheduler != 'task_fifo':
+                cmd.extend(['--context-budget', str(args.context_budget), '--context-safety', str(args.context_safety),
+                            '--aging-seconds', str(args.aging_seconds)])
+            cmd.extend(prediction_cli_args(args))
             if args.tool_delay is not None:
                 cmd.extend(['--tool-delay', *map(str, args.tool_delay)])
             if args.test:
@@ -401,7 +421,7 @@ def main():
         if rc:
             raise RuntimeError(f'runner exited {rc}; retained logs: {out / (run + ".agent.log")}')
         config_path = run_dir / 'config.json'
-        config = json.loads(config_path.read_text())
+        config = json.loads(config_path.read_text(encoding='utf-8'))
         config.update(combination=args.combination, long_tier=args.long_tier, selection_seed=args.seed,
                       workload_source=str(args.workload))
         config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding='utf-8')

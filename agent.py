@@ -14,6 +14,8 @@ import httpx
 
 import metrics
 import monitor
+from prediction.tokenization import LlamaTokenizer
+from request_scheduler import CAPACITY_POLICIES, SCHEDULER_POLICIES, RequestScheduler
 
 
 URL = "http://127.0.0.1:8080"
@@ -279,18 +281,146 @@ def initial_messages(task):
     ]
 
 
-async def run_agent(llm, client, task):
+def add_scheduler_arguments(parser):
+    parser.add_argument('--scheduler', choices=SCHEDULER_POLICIES, default='task_fifo')
+    parser.add_argument('--context-budget', type=int,
+                        help='usable shared KV context tokens for a capacity scheduler')
+    parser.add_argument('--context-safety', type=int, default=32,
+                        help='extra context tokens to reserve per in-flight request')
+    parser.add_argument('--aging-seconds', type=float, default=180,
+                        help='ready wait after which an older request takes priority')
+
+
+def configure_scheduler(args, server_capacity=None):
+    args.scheduler = getattr(args, 'scheduler', 'task_fifo')
+    if getattr(args, 'prediction', None) is None:
+        args.prediction = 'ema' if args.scheduler == 'capacity_predicted' else 'off'
+    if args.scheduler == 'task_fifo':
+        require(getattr(args, 'context_budget', None) is None,
+                '--context-budget requires a capacity scheduler')
+        return
+    require(args.scheduler in CAPACITY_POLICIES, 'unknown scheduler')
+    if args.context_budget is None:
+        args.context_budget = server_capacity
+    require(type(args.context_budget) is int and args.context_budget > 0,
+            'capacity schedulers require a positive --context-budget')
+    if server_capacity is not None:
+        require(args.context_budget <= server_capacity, '--context-budget cannot exceed --ctx-size')
+    require(type(args.context_safety) is int and 0 <= args.context_safety < args.context_budget,
+            '--context-safety must be nonnegative and smaller than --context-budget')
+    require(math.isfinite(args.aging_seconds) and args.aging_seconds > 0,
+            '--aging-seconds must be finite and positive')
+    if args.scheduler == 'capacity_predicted':
+        require(args.prediction != 'off', 'capacity_predicted requires an enabled --prediction method')
+
+
+def scheduler_settings(args):
+    if args.scheduler == 'task_fifo':
+        return {}
+    return dict(context_budget=args.context_budget, context_safety=args.context_safety,
+                aging_seconds=args.aging_seconds)
+
+
+async def count_test_prompt(messages):
+    # Synthetic token count for orchestration checks without llama-server.
+    return 1 + sum(len((m.get('content') or '').split()) for m in messages)
+
+
+async def _run_request(llm, client, task, step, messages, max_tokens, previous_output_tokens,
+                       prediction_session, scheduler, count_prompt, context_safety, use_prediction):
+    tid = task["task_id"]
+    prepared = None
+    if scheduler is not None:
+        start = time.perf_counter()
+        try:
+            prompt_tokens = await count_prompt(messages)
+        except Exception as exc:
+            log('request_prepare_error', task_id=tid, step=step, phase='tokenization',
+                error=repr(exc)[:300])
+            raise
+        tokenization_s = time.perf_counter() - start
+        prediction_s = None
+        if prediction_session is not None:
+            start = time.perf_counter()
+            prepared = await prediction_session.prepare(
+                task, step, messages, max_tokens, previous_output_tokens,
+                prompt_tokens=prompt_tokens, tokenization_s=tokenization_s)
+            prediction_s = time.perf_counter() - start
+        output_budget, source = max_tokens, 'cap'
+        if use_prediction:
+            estimate = prepared[2].upper_context_tokens
+            if estimate is not None and prepared[1].calibration_scope is not None:
+                output_budget, source = estimate - prompt_tokens, 'predicted_upper'
+            else:
+                source = 'cap_fallback'
+        reservation = prompt_tokens + output_budget + context_safety
+        hard_reservation = prompt_tokens + max_tokens + context_safety
+        log('request_budget', task_id=tid, step=step, prompt_tokens=prompt_tokens,
+            max_output_tokens=max_tokens, reserved_output_tokens=output_budget,
+            reservation_tokens=reservation, hard_reservation_tokens=hard_reservation,
+            tokenization_s=tokenization_s, prediction_s=prediction_s, reservation_source=source)
+    elif prediction_session is not None:
+        prepared = await prediction_session.prepare(task, step, messages, max_tokens, previous_output_tokens)
+
+    dispatched = False
+
+    async def generate():
+        nonlocal dispatched
+        dispatched = True
+        if scheduler is not None and step == 0:
+            log("task_start", task_id=tid, doc_id=task["doc_id"])
+        log("llm_start", task_id=tid, step=step)
+        try:
+            text, info = await llm(client, messages, max_tokens, seed=task['llm_seed'])
+        except BaseException as exc:
+            status = 'timeout' if isinstance(exc, httpx.TimeoutException) else 'error'
+            error = repr(exc)[:300]
+            if scheduler is not None:
+                log('llm_error', task_id=tid, step=step, status=status, error=error)
+            if prepared is not None:
+                prediction_session.observe(prepared[0], status, error=error)
+            raise
+        log("llm_end", task_id=tid, step=step, text=text, **info)
+        if prepared is not None:
+            prediction_session.observe(prepared[0], 'ok', info)
+        if scheduler is not None:
+            actual_prompt = info.get('prompt_tokens_requested')
+            if actual_prompt is None:
+                actual_prompt = info.get('prompt_tokens')
+            if actual_prompt is not None and actual_prompt != prompt_tokens:
+                log('request_prompt_mismatch', task_id=tid, step=step,
+                    prompt_tokens=prompt_tokens, actual_prompt_tokens=actual_prompt)
+            actual_output = info.get('completion_tokens')
+            if actual_output is not None and actual_output > output_budget:
+                log('request_underestimate', task_id=tid, step=step,
+                    reserved_output_tokens=output_budget, actual_output_tokens=actual_output)
+        return text, info
+
+    if scheduler is None:
+        return await generate()
+    try:
+        return await scheduler.submit(tid, step, reservation, generate,
+                                      hard_reservation=hard_reservation, reservation_source=source)
+    except BaseException as exc:
+        if prepared is not None and not dispatched:
+            prediction_session.observe(prepared[0], 'error', error=repr(exc)[:300])
+        raise
+
+
+async def run_agent(llm, client, task, prediction_session=None, *,
+                    scheduler=None, count_prompt=None, context_safety=0, use_prediction=False):
     tid = task["task_id"]
     messages = initial_messages(task)
     n_steps = task["tool_calls"] + 1
+    previous_output_tokens = None
     for step in range(n_steps):
         last = step == n_steps - 1
         if step:
             messages.append({'role': 'user', 'content': task['step_instructions'][step]})
-        log("llm_start", task_id=tid, step=step)
         max_tokens = task["final_tokens"] if last else task["step_tokens"]
-        text, info = await llm(client, messages, max_tokens, seed=task['llm_seed'])
-        log("llm_end", task_id=tid, step=step, text=text, **info)
+        text, info = await _run_request(llm, client, task, step, messages, max_tokens, previous_output_tokens,
+                                        prediction_session, scheduler, count_prompt, context_safety, use_prediction)
+        previous_output_tokens = info.get('completion_tokens')
         messages.append({"role": "assistant", "content": text})
         if not last:
             call_id = f"call_{tid}_{step}"
@@ -312,21 +442,44 @@ async def producer(queue, tasks, n_workers):
     for _ in range(n_workers):
         await queue.put(None)  # signal to workers to exit
 
-async def worker(worker_id, queue, llm, client):
+async def worker(worker_id, queue, llm, client, prediction_session=None):
     while True:
         task = await queue.get()
         if task is None:
             return
         log("task_start", task_id=task["task_id"], worker=worker_id, doc_id=task["doc_id"])
-        summary = None
-        try:
-            summary = await run_agent(llm, client, task)
-            status, err = "ok", None
-        except httpx.TimeoutException:
-            status, err = "timeout", "request timeout"
-        except Exception as e:                  # server error, connection dropped, etc.
-            status, err = "error", repr(e)[:300]
-        log("task_end", task_id=task["task_id"], worker=worker_id, status=status, error=err, summary=summary)
+        await execute_task(llm, client, task, prediction_session, worker_id=worker_id)
+
+
+async def execute_task(llm, client, task, prediction_session, *, worker_id=None, **options):
+    summary = None
+    try:
+        summary = await run_agent(llm, client, task, prediction_session, **options)
+        status, err = "ok", None
+    except httpx.TimeoutException:
+        status, err = "timeout", "request timeout"
+    except Exception as exc:
+        status, err = "error", repr(exc)[:300]
+    log("task_end", task_id=task["task_id"], worker=worker_id, status=status, error=err, summary=summary)
+
+
+async def scheduled_tasks(tasks, llm, client, args, prediction_session):
+    scheduler = RequestScheduler(args.c, args.context_budget, args.aging_seconds, log)
+    count_prompt = count_test_prompt if args.test else LlamaTokenizer(client, URL).count
+    for task in tasks:
+        log("task_arrive", task_id=task["task_id"])
+    pending = [asyncio.create_task(execute_task(
+        llm, client, task, prediction_session, scheduler=scheduler, count_prompt=count_prompt,
+        context_safety=args.context_safety, use_prediction=args.scheduler == 'capacity_predicted'))
+        for task in tasks]
+    try:
+        await asyncio.gather(*pending)
+    finally:
+        for task_run in pending:
+            if not task_run.done():
+                task_run.cancel()
+        await scheduler.close()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def main(args):
@@ -338,6 +491,10 @@ async def main(args):
         raise ValueError('concurrency, task count and timeout must be positive')
     require(math.isfinite(args.mem_interval) and args.mem_interval >= 0,
             'mem-interval must be finite and nonnegative')
+    from prediction.runtime import validate_prediction_arguments, PredictionSession
+    configure_scheduler(args)
+    validate_prediction_arguments(args)
+    capacity_scheduler = args.scheduler in CAPACITY_POLICIES
     tasks = load_workload(args.workload, args.combination, args.long_tier, args.n, args.seed)
     if args.tool_delay is not None:
         apply_tool_delay(tasks, args.tool_delay)
@@ -354,35 +511,58 @@ async def main(args):
         spec = make_workload_spec(args.workload, tasks, workload_manifest)
         require(load_workload_from_spec(spec, workload_manifest) == tasks, 'source changed during selection')
         workload_manifest.write_text(json.dumps(dict(workload_spec=spec), indent=2), encoding='utf-8')
-    queue = asyncio.Queue()
     async with httpx.AsyncClient(timeout=args.timeout) as client:
         props = {}
         if not args.test:
             try:
-                props = (await client.get(f"{URL}/props", timeout=5)).json()
-            except Exception:
-                pass
+                response = await client.get(f"{URL}/props", timeout=5)
+                response.raise_for_status()
+                props = response.json()
+                if not isinstance(props, dict):
+                    raise ValueError('expected an object')
+            except Exception as exc:
+                if capacity_scheduler:
+                    raise ValueError('capacity schedulers require usable llama-server /props') from exc
+                props = {}
         props.pop('chat_template', None)
+        generation_settings = props.get('default_generation_settings')
+        n_ctx = generation_settings.get('n_ctx') if isinstance(generation_settings, dict) else None
+        total_slots = props.get('total_slots')
+        if capacity_scheduler and not args.test:
+            require(type(n_ctx) is int and n_ctx > 0, 'server /props must report its context capacity')
+            require(args.context_budget <= n_ctx,
+                    f'context budget {args.context_budget} exceeds reported server capacity {n_ctx}')
+            require(type(total_slots) is int and total_slots >= args.c,
+                    'request concurrency cannot exceed the server slot count')
         proc = None if args.test else monitor.find_server_process(URL, args.server_pid)
         pid = proc.pid if proc else None
         if not args.test and proc is None:
             print('warning: server PID unavailable; process memory will be missing')
-        if props.get('total_slots', args.c) < args.c:
+        if type(total_slots) is int and total_slots < args.c:
             print('warning: server slots < C; requests may queue inside the server')
-        server = dict(total_slots=props.get("total_slots"), build=props.get("build_info"), pid=pid,
-                      n_ctx=props.get("default_generation_settings", {}).get("n_ctx"))
+        server = dict(total_slots=total_slots, build=props.get("build_info"), pid=pid, n_ctx=n_ctx)
         config = dict(run=run, concurrency=args.c, n_tasks=len(tasks), test=args.test, url=URL, model=props.get("model_path"),
                       server=server, mem_interval=args.mem_interval, t0_epoch=T0_EPOCH,
                       task_ids=[t['task_id'] for t in tasks],
                       workload_manifest=os.path.relpath(workload_manifest, Path(out_dir).resolve()))
-        config.update(schema_version=3, runner='agent.py', scheduler='task_fifo',
+        config.update(schema_version=3, runner='agent.py', scheduler=args.scheduler,
+                      concurrency_unit='requests' if capacity_scheduler else 'tasks',
+                      scheduler_settings=scheduler_settings(args),
                       host=None if args.test else monitor.host_info(),
                       server_process=monitor.describe_process(proc), server_props=props)
         config.update(workload=args.workload, combination=args.combination, long_tier=args.long_tier,
                       selection_seed=args.seed, tool_delay_override=args.tool_delay,
                       arrival='all_at_once_file_order', timeout_s=args.timeout,
                       cache_prompt=args.cache_prompt == 'on', temperature=0, ignore_eos=False, enable_thinking=False)
-        with open(os.path.join(out_dir, "config.json"), "w") as f:
+        prediction_session = None
+        if getattr(args, 'prediction', 'off') != 'off':
+            prediction_session = PredictionSession(
+                args, client, URL, out_dir, run, lambda: time.perf_counter() - T0,
+                model_path=props.get('model_path'),
+                server_cmdline=(config.get('server_process') or {}).get('cmdline'),
+                mode='admission' if args.scheduler == 'capacity_predicted' else 'shadow')
+        config['prediction'] = prediction_session.metadata if prediction_session else dict(enabled=False)
+        with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
         mon = monitor.MemoryMonitor(os.path.join(out_dir, 'memory.jsonl'),
                                     lambda: time.perf_counter() - T0, args.mem_interval,
@@ -394,41 +574,58 @@ async def main(args):
                     await mon.start()
                 else:
                     Path(out_dir, 'memory.jsonl').touch()
-                workers = [asyncio.create_task(worker(w, queue, llm, client)) for w in range(args.c)]
-                await producer(queue, tasks, args.c)
-                await asyncio.gather(*workers)
+                if capacity_scheduler:
+                    await scheduled_tasks(tasks, llm, client, args, prediction_session)
+                else:
+                    queue = asyncio.Queue()
+                    workers = [asyncio.create_task(worker(w, queue, llm, client, prediction_session))
+                               for w in range(args.c)]
+                    await producer(queue, tasks, args.c)
+                    await asyncio.gather(*workers)
             finally:
+                if prediction_session is not None:
+                    prediction_session.close()
                 if mon._task is not None:
                     await mon.stop()
                 EVENT_FILE = None
-    check(args.c)
+    check(args.c, args.scheduler)
     metrics.report(out_dir)
     print(f"\nResults written to {out_dir}/events.jsonl, memory.jsonl, metrics.json and config.json")
 
-def check(c):
-    """Print per-task times, and check FIFO order and the concurrency limit."""
+def check(c, policy='task_fifo'):
+    """Print per-task times and check the applicable concurrency limit."""
     arrive = {e["task_id"]: e["t"] for e in EVENTS if e["event"] == "task_arrive"}
     start = {e["task_id"]: e["t"] for e in EVENTS if e["event"] == "task_start"}
     end = {e["task_id"]: e["t"] for e in EVENTS if e["event"] == "task_end"}
     print("\ntask  queue_s  service_s  completion_s")
-    for tid in arrive:                          # arrival order (== start order under FIFO)
-        print(f"{tid:>4}  {start[tid] - arrive[tid]:7.2f}  {end[tid] - start[tid]:9.2f}  {end[tid] - arrive[tid]:12.2f}")
-    order_start = sorted(start, key=start.get)
-    print("\nFIFO (start order == arrival order):", order_start == sorted(arrive, key=arrive.get))
-    running, peak = 0, 0
-    for e in EVENTS:                            # events are already sorted by time
-        if e["event"] == "task_start":
-            running += 1
-        elif e["event"] == "task_end":
-            running -= 1
-        peak = max(peak, running)
-    print(f"Peak concurrent tasks {peak} (limit C={c}):", peak <= c)
-    print(f"Total time {max(end.values()):.2f}s")
+    for tid, arrived in arrive.items():
+        completion = end[tid] - arrived
+        if tid in start:
+            print(f"{tid:>4}  {start[tid] - arrived:7.2f}  {end[tid] - start[tid]:9.2f}  {completion:12.2f}")
+        else:
+            print(f"{tid:>4}      n/a        n/a  {completion:12.2f}")
+    if policy == 'task_fifo':
+        print("\nFIFO (start order == arrival order):", list(start) == list(arrive))
+        running, peak = 0, 0
+        for e in EVENTS:
+            if e["event"] == "task_start":
+                running += 1
+            elif e["event"] == "task_end":
+                running -= 1
+            peak = max(peak, running)
+        print(f"Peak concurrent tasks {peak} (limit C={c}):", peak <= c)
+    else:
+        peak = max((e['in_flight_requests'] for e in EVENTS if e['event'] == 'request_dispatch'), default=0)
+        print(f"Peak concurrent requests {peak} (limit C={c}):", peak <= c)
+    print(f"Total time {max(end.values(), default=0):.2f}s")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("-c", type=int, default=2, help="concurrency workers")
+    from prediction.runtime import add_prediction_arguments
+    add_prediction_arguments(parser, default=None)
+    add_scheduler_arguments(parser)
+    parser.add_argument("-c", type=int, default=2, help="task workers or in-flight LLM requests")
     parser.add_argument("-n", type=int, default=6, help="number of article-source tasks (fixed task files keep their own count)")
     parser.add_argument("--test", action="store_true", help="test")
     parser.add_argument('--workload', required=True,

@@ -227,6 +227,57 @@ class MetricsIntegration(unittest.TestCase):
             self.assertEqual(result['tasks']['failure_rate'], 1)
             self.assertEqual(result['throughput']['makespan_s'], 5)
 
+    def test_request_scheduler_metrics_distinguish_rejected_and_started_requests(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(n_tasks=3, concurrency=1, scheduler='capacity_predicted', concurrency_unit='requests')
+            (root / 'config.json').write_text(json.dumps(config))
+            events = [dict(t=0, event='task_arrive', task_id=task_id) for task_id in ('large', 'fit', 'timeout')]
+            events += [
+                dict(t=0, event='request_ready', task_id='large', step=0),
+                dict(t=1, event='request_reject', task_id='large', step=0, reason='request_exceeds_capacity'),
+                dict(t=1, event='task_end', task_id='large', status='error'),
+                dict(t=1, event='request_budget', task_id='fit', step=0, prompt_tokens=80,
+                     reserved_output_tokens=15, reservation_tokens=95, tokenization_s=0.12, prediction_s=0.003),
+                dict(t=1, event='request_ready', task_id='fit', step=0),
+                dict(t=1.5, event='request_defer', task_id='fit', step=0, reason='capacity'),
+                dict(t=2, event='request_dispatch', task_id='fit', step=0, ready_wait_s=1, reason='aged',
+                     reserved_tokens=95, reservation_source='predicted_upper'),
+                dict(t=2, event='task_start', task_id='fit'),
+                dict(t=2, event='llm_start', task_id='fit', step=0),
+                dict(t=5, event='llm_end', task_id='fit', step=0, prompt_tokens_requested=78,
+                     completion_tokens=20, latency_s=3),
+                dict(t=5, event='task_end', task_id='fit', status='ok'),
+                dict(t=5, event='request_ready', task_id='timeout', step=0),
+                dict(t=6, event='request_dispatch', task_id='timeout', step=0, ready_wait_s=1,
+                     reserved_tokens=85, reservation_source='cap_fallback'),
+                dict(t=6, event='task_start', task_id='timeout'),
+                dict(t=6, event='llm_start', task_id='timeout', step=0),
+                dict(t=7, event='llm_error', task_id='timeout', step=0, status='timeout'),
+                dict(t=7, event='scheduler_abort', task_id='timeout', step=0),
+                dict(t=9, event='task_end', task_id='timeout', status='timeout'),
+            ]
+            (root / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            result = metrics.compute(folder)
+            scheduler = result['scheduler']
+            self.assertEqual(result['tasks']['failure_rate'], 0.667)
+            self.assertEqual(result['failures']['request_errors'], 1)
+            self.assertEqual(result['failures']['timeouts'], 1)
+            self.assertEqual(result['concurrency_timeline']['tasks']['peak'], 1)
+            self.assertEqual(result['concurrency_timeline']['llm_in_flight']['mean'], 0.444)
+            self.assertEqual(scheduler['request_ready_wait_s']['n'], 2)
+            self.assertEqual(scheduler['rejected_ready_wait_s']['p50'], 1)
+            self.assertEqual(scheduler['rejection_reasons'], {'request_exceeds_capacity': 1})
+            self.assertEqual(scheduler['deferred_requests'], 1)
+            self.assertEqual(scheduler['aged_dispatches'], 1)
+            self.assertEqual(scheduler['aborted'], 1)
+            self.assertEqual(scheduler['peak_reserved_tokens'], 95)
+            self.assertEqual(scheduler['output_observations'], 1)
+            self.assertEqual(scheduler['underestimated_requests'], 1)
+            self.assertEqual(scheduler['underestimated_output_tokens']['max'], 5)
+            self.assertEqual(scheduler['prompt_count_mismatches'], 1)
+            self.assertEqual(scheduler['context_tokens_actual_minus_reserved']['max'], 3)
+
 
 if __name__ == '__main__':
     unittest.main()

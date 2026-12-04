@@ -1,0 +1,10 @@
+# Copy to course.tfvars and replace values for your course account.
+# Account IDs and public keys are not credentials. Never place AWS secrets here.
+region              = "us-west-2"
+expected_account_id = "REPLACE_WITH_COURSE_ACCOUNT_ID"
+instance_name       = "cse291-personal-phase1"
+instance_type       = "g4dn.xlarge"
+use_spot            = false
+key_name            = "REPLACE_WITH_YOUR_NEW_KEY_NAME"
+ssh_public_key_path = "../.local/ssh/REPLACE_WITH_KEY_NAME.pub"
+ssh_cidr            = "REPLACE_WITH_YOUR_PUBLIC_IPV4/32"

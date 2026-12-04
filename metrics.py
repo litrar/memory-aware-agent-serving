@@ -1,4 +1,4 @@
-"""Phase 1 metrics for agent.py runs.
+"""Metrics for agent.py runs.
 
     python metrics.py results/c2_n6                    # print the metrics, write results/c2_n6/metrics.json
     python metrics.py results/c1_n12 results/c4_n12    # several runs: also write results/summary.csv
@@ -264,6 +264,82 @@ def counter_delta(mem, key):
     return dict(total=d, per_s=r(d / span if span else None))
 
 
+def request_reservation_metrics(budgets, llm):
+    """Compare each returned request with its budget, leaving missing usage unknown."""
+    output_deltas, prompt_deltas, context_deltas = [], [], []
+    for event in llm:
+        budget = budgets.get((event['task_id'], event['step']))
+        if budget is None:
+            continue
+        output = event.get('completion_tokens')
+        prompt = event.get('prompt_tokens_requested')
+        if prompt is None:
+            prompt = event.get('prompt_tokens')
+        if output is not None:
+            output_deltas.append(output - budget['reserved_output_tokens'])
+        if prompt is not None:
+            prompt_deltas.append(prompt - budget['prompt_tokens'])
+        if prompt is not None and output is not None:
+            context_deltas.append(prompt + output - budget['reservation_tokens'])
+
+    exceeded = [delta for delta in output_deltas if delta > 0]
+    return dict(output_observations=len(output_deltas), underestimated_requests=len(exceeded),
+                underestimation_rate=r(len(exceeded) / len(output_deltas)) if output_deltas else None,
+                underestimated_output_tokens=dist(exceeded), output_tokens_actual_minus_reserved=dist(output_deltas),
+                prompt_count_mismatches=sum(delta != 0 for delta in prompt_deltas),
+                prompt_tokens_actual_minus_counted=dist(prompt_deltas),
+                context_over_reservation_requests=sum(delta > 0 for delta in context_deltas),
+                context_tokens_actual_minus_reserved=dist(context_deltas))
+
+
+def request_scheduler_metrics(cfg, events, llm):
+    """Describe waiting and admission outcomes independently of backend generation latency."""
+    if cfg.get('concurrency_unit') != 'requests' and not any(
+            e['event'] in ('request_ready', 'request_dispatch', 'request_reject') for e in events):
+        return None
+
+    budgets, ready, dispatched, rejected, deferred = {}, {}, {}, {}, set()
+    defer_reasons, reject_reasons, reservation_sources = Counter(), Counter(), Counter()
+    aborted = 0
+    for e in events:
+        event = e['event']
+        if event == 'scheduler_abort':
+            aborted += 1
+        if event not in ('request_budget', 'request_ready', 'request_dispatch', 'request_reject', 'request_defer'):
+            continue
+        key = e['task_id'], e['step']
+        if event == 'request_budget':
+            budgets[key] = e
+        elif event == 'request_ready':
+            ready[key] = e
+        elif event == 'request_dispatch':
+            dispatched[key] = e
+            if e.get('reservation_source'):
+                reservation_sources[e['reservation_source']] += 1
+        elif event == 'request_reject':
+            rejected[key] = e
+            reject_reasons[e['reason']] += 1
+        elif event == 'request_defer':
+            deferred.add(key)
+            defer_reasons[e['reason']] += 1
+
+    return dict(policy=cfg.get('scheduler'), concurrency_unit='requests', ready_requests=len(ready),
+                dispatched_requests=len(dispatched), rejected_requests=len(rejected),
+                rejected_tasks=len({tid for tid, _ in rejected}), rejection_reasons=dict(reject_reasons),
+                unresolved_ready_requests=len(ready.keys() - dispatched.keys() - rejected.keys()),
+                request_ready_wait_s=dist([e.get('ready_wait_s') for e in dispatched.values()]),
+                returning_ready_wait_s=dist([e.get('ready_wait_s') for e in dispatched.values() if e['step'] > 0]),
+                rejected_ready_wait_s=dist([e['t'] - ready[key]['t'] for key, e in rejected.items() if key in ready]),
+                deferred_requests=len(deferred), deferred_events=sum(defer_reasons.values()),
+                defer_reasons=dict(defer_reasons), aborted=aborted,
+                aged_dispatches=sum(e.get('reason') == 'aged' for e in dispatched.values()),
+                peak_reserved_tokens=max((e.get('reserved_tokens') or 0 for e in dispatched.values()), default=0),
+                reservation_sources=dict(reservation_sources),
+                tokenization_s=dist([e.get('tokenization_s') for e in budgets.values()]),
+                prediction_s=dist([e.get('prediction_s') for e in budgets.values()]),
+                **request_reservation_metrics(budgets, llm))
+
+
 def compute(run_dir):
     with open(os.path.join(run_dir, "config.json"), encoding="utf-8") as f:
         cfg = json.load(f)
@@ -274,6 +350,7 @@ def compute(run_dir):
     start = {e["task_id"]: e["t"] for e in ev if e["event"] == "task_start"}
     end = {e["task_id"]: e for e in ev if e["event"] == "task_end"}
     llm = [e for e in ev if e["event"] == "llm_end"]
+    scheduler = request_scheduler_metrics(cfg, ev, llm)
     status = Counter(e["status"] for e in end.values())
     ok = [tid for tid, e in end.items() if e["status"] == "ok"]
     t0 = min(arrive.values(), default=0)
@@ -353,6 +430,8 @@ def compute(run_dir):
             ch["tasks"].append((t, 1)); ch["runnable"].append((t, 1))
         elif e["event"] == "llm_start":
             ch["llm"].append((t, 1)); open_llm.add(tid)
+        elif e["event"] == "llm_error" and tid in open_llm:
+            ch["llm"].append((t, -1)); open_llm.discard(tid)
         elif e["event"] == "llm_end":
             ch["llm"].append((t, -1)); open_llm.discard(tid)
             if e.get("prompt_tokens") is not None:          # tokens this task now holds in the KV cache
@@ -364,9 +443,10 @@ def compute(run_dir):
             ch["tool"].append((t, -1)); open_tool.discard(tid); tool_s += t - tool_start.pop(tid)
             ch["runnable"].append((t, 1))
         elif e["event"] == "task_end":
-            ch["tasks"].append((t, -1))
-            if tid not in open_tool:
-                ch["runnable"].append((t, -1))
+            if tid in start:                            # a request can be rejected before task_start
+                ch["tasks"].append((t, -1))
+                if tid not in open_tool:
+                    ch["runnable"].append((t, -1))
             if tid in open_llm:
                 ch["llm"].append((t, -1)); open_llm.discard(tid)
             if tid in open_tool:
@@ -467,7 +547,9 @@ def compute(run_dir):
 
     # --- failures: requests that failed (llm_error; older runs: failed tasks), which of them for lack of memory,
     #     and the load when the first one happened
-    errors = [e for e in ev if e["event"] == "llm_error"] or [e for e in end.values() if e["status"] != "ok"]
+    errors = [e for e in ev if e["event"] == "llm_error"]
+    if scheduler is None and not errors:
+        errors = [e for e in end.values() if e["status"] != "ok"]
     mem_errors = [e for e in errors if MEMORY_ERROR.search(e.get("error") or "")]
     first = None
     if mem_errors:
@@ -566,6 +648,7 @@ def compute(run_dir):
                     peak_gpu_used_mib=peak("gpu_used_mib"), peak_sys_used_mib=peak("sys_used_mib"))
 
     return dict(run=cfg.get("run"), concurrency=cfg.get("concurrency"), n_tasks=cfg.get("n_tasks"),
+                **({'scheduler': scheduler} if scheduler is not None else {}),
                 headline=headline,
                 condition={k: cfg.get(k) for k in ('scheduler', 'workload', 'combination', 'long_tier', 'selection_seed', 'timeout_s', 'arrival',
                                           'tool_delay_override', 'cache_prompt')},
@@ -624,6 +707,11 @@ def print_report(m):
           f"unfinished {t['unfinished']}  failure rate {fmt_pct(t['failure_rate'])}")
     print(f"completion   {fmt_dist(m['completion_s'])}   (ok tasks, arrive -> end)")
     print(f"queueing     {fmt_dist(m['queue_s'])}")
+    if scheduler := m.get('scheduler'):
+        print(f"request wait {fmt_dist(scheduler['request_ready_wait_s'])}   (ready -> dispatch)")
+        print(f"scheduler    {scheduler['policy']}  rejected {scheduler['rejected_requests']}  "
+              f"deferred {scheduler['deferred_requests']}  peak reserved {scheduler['peak_reserved_tokens']} tokens  "
+              f"underestimates {scheduler['underestimated_requests']}/{scheduler['output_observations']}")
     print(f"service      {fmt_dist(m['service_s'])}")
     print(f"throughput   {th['tasks_per_min']} tasks/min  {th['requests_per_s']} req/s  "
           f"{th['output_tok_per_s']} output tok/s  {th['prefill_tok_per_s']} prefill tok/s  "

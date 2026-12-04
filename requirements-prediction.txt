@@ -1,0 +1,2 @@
+# Training only; saved JSON predictors do not import scikit-learn at inference.
+scikit-learn==1.9.1
